@@ -20,8 +20,10 @@
 ; OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 ; SOFTWARE.
 
+%ifndef BREAD_EMBEDDED
 [BITS 16]
 [ORG 0x0000] ; >> CHANGE_HERE <<
+%endif
 
 %include "constants.inc"
 
@@ -47,8 +49,22 @@ _start:
 	pushfd
 	push ds
 
+%ifdef BREAD_EMBEDDED
+	; Variables in RAM; the caller saves and restores GS
+	mov ax, BREAD_DATA_SEG
+	mov gs, ax
+	mov byte [BVAR:state], STATE_DEFAULT
+%endif
+
 	; Setup UART for early error messages
 	call setup_uart
+
+%ifdef BREAD_EMBEDDED
+	; Called in real mode: the IVT is at 0000:0000
+	xor bx, bx
+	mov ds, bx
+	jmp .configure_handlers
+%endif
 
 	; Check the current IDT pointer and save
 	; our entry to it
@@ -108,12 +124,18 @@ _start:
 
 	xor eax, eax
 
+%ifndef BREAD_EMBEDDED
 	; Enable TF right now too
 	pushf
 	mov bp, sp
 	or word [bp], EFLAGS_TF
 	popf
+%else
+	; TF only in the saved flags: popfd below enables it, the first
+	; stop is at the end of this routine and 'continue' runs freely
+%endif
 
+%ifndef BREAD_EMBEDDED
 	xor dx, dx
 .random_label:
 	; Random instructions to dbg before return
@@ -123,14 +145,15 @@ _start:
 	inc eax
 	nop
 	nop
-	inc dword [cs:random_data] ; Write watchpoint
+	inc dword [BVAR:random_data] ; Write watchpoint
 	nop
 	nop
 	nop
-	mov ebx, dword [cs:random_data] ; Read watchpoint
+	mov ebx, dword [BVAR:random_data] ; Read watchpoint
 	nop
 	cmp dx, 5
 	jne .random_label
+%endif
 
 .exit:
 	; Restore old registers and flags
@@ -138,6 +161,11 @@ _start:
 	popfd
 	popad
 
+%ifdef BREAD_EMBEDDED
+	; Near call from the BIOS hook, which re-executes the
+	; instructions it replaced
+	ret
+%else
 	; >> CHANGE_HERE <<
 	; Overwritten BIOS instructions below (if any)
 	nop
@@ -147,6 +175,7 @@ _start:
 
 	; Return from caller/BIOS
 	retf
+%endif
 
 random_data: dd 0xdeadbeef
 
@@ -200,12 +229,17 @@ handler_int1:
 	; Since we may also wakeup (from hlt) due to
 	; another interrupt, we need to check if our
 	; flag allows us to proceed or not.
-	cmp byte [cs:should_step], 1
+	cmp byte [BVAR:should_step], 1
 	jne exit_int1_iret
 %endif
 
 	; Save everyone
 	push_regs
+
+%ifdef BREAD_EMBEDDED
+	mov ax, BREAD_DATA_SEG     ; GS restored by pop_regs
+	mov gs, ax
+%endif
 
 handler_int1_send:
 	; Send all regs and stop reason to our bridge
@@ -225,12 +259,12 @@ handler_int1_send:
 	; Backup it!
 	; Location:
 	;
-	mov word [cs:saved_eip], bx
-	mov word [cs:saved_cs],  ds
+	mov word [BVAR:saved_eip], bx
+	mov word [BVAR:saved_cs],  ds
 
 	; Our original insns
 	mov eax, dword [ds:bx]
-	mov dword [cs:saved_insn], eax
+	mov dword [BVAR:saved_insn], eax
 
 	; Overwrite it!
 	mov dword [ds:bx], STOP_OPC
@@ -240,7 +274,7 @@ handler_int1_send:
 	call uart_write_dword
 
 	; should_step = 0
-	mov byte [cs:should_step], 0
+	mov byte [BVAR:should_step], 0
 %endif
 
 	; Disable breakpoints
@@ -288,10 +322,10 @@ read_uart:
 %endif
 
 	inputb UART_RB
-	mov byte [cs:byte_read], al
+	mov byte [BVAR:byte_read], al
 
 	; Check state and acts accordingly
-	cmp byte [cs:state], STATE_DEFAULT
+	cmp byte [BVAR:state], STATE_DEFAULT
 	jne .check_other_states
 
 	; Accordingly with the byte received, decides
@@ -332,22 +366,22 @@ read_uart:
 	; Already inside a state, check which one
 	; and acts accordingly
 .check_other_states:
-	cmp byte [cs:state], STATE_READ_MEM
+	cmp byte [BVAR:state], STATE_READ_MEM
 	je .state_read_memory_params
 
-	cmp byte [cs:state], STATE_WRITE_MEM_PARAMS
+	cmp byte [BVAR:state], STATE_WRITE_MEM_PARAMS
 	je .state_write_memory_params
 
-	cmp byte [cs:state], STATE_WRITE_MEM
+	cmp byte [BVAR:state], STATE_WRITE_MEM
 	je .state_write_memory
 
-	cmp byte [cs:state], STATE_SW_BREAKPOINT
+	cmp byte [BVAR:state], STATE_SW_BREAKPOINT
 	je .state_add_sw_breakpoint_params
 
-	cmp byte [cs:state], STATE_REG_WRITE_PARAMS
+	cmp byte [BVAR:state], STATE_REG_WRITE_PARAMS
 	je .state_reg_write_params
 
-	cmp byte [cs:state], STATE_HW_WATCH
+	cmp byte [BVAR:state], STATE_HW_WATCH
 	je .state_add_hw_watch_params
 
 	jmp read_uart
@@ -371,14 +405,14 @@ read_uart:
 	call uart_write_byte
 
 	; Convert to SEG:OFF
-	mov eax, dword [cs:read_mem_addr]
+	mov eax, dword [BVAR:read_mem_addr]
 	call phys_to_seg
 
 	; Set our seg:off accordingly
 	mov ds, ax
 	mov si, bx
 
-	mov cx, word [cs:read_mem_size]
+	mov cx, word [BVAR:read_mem_size]
 	.mem_dump:
 		lodsb
 		mov bl, al
@@ -386,7 +420,7 @@ read_uart:
 		loop .mem_dump
 
 	; Reset our state
-	mov byte [cs:state], STATE_DEFAULT
+	mov byte [BVAR:state], STATE_DEFAULT
 	jmp read_uart
 
 	; ---------------------------------------------
@@ -397,10 +431,10 @@ read_uart:
 	; Start of state
 	;
 .state_start_write_memory:
-	mov byte  [cs:byte_counter],  0
-	mov word  [cs:read_mem_size], 0
-	mov dword [cs:read_mem_addr], 0
-	mov byte [cs:state], STATE_WRITE_MEM_PARAMS
+	mov byte  [BVAR:byte_counter],  0
+	mov word  [BVAR:read_mem_size], 0
+	mov dword [BVAR:read_mem_addr], 0
+	mov byte [BVAR:state], STATE_WRITE_MEM_PARAMS
 	jmp read_uart
 
 	;
@@ -408,14 +442,14 @@ read_uart:
 	;
 .state_write_memory_params:  ; params = address (4-bytes LE) +
 	; Save new byte read                size (2-bytes LE)
-	movzx bx, byte [cs:byte_counter]
-	mov   byte [cs:read_mem_params+bx], al
-	inc   byte [cs:byte_counter]
+	movzx bx, byte [BVAR:byte_counter]
+	mov   byte [BVAR:read_mem_params+bx], al
+	inc   byte [BVAR:byte_counter]
 
 	; Check if we read everything
-	cmp byte [cs:byte_counter], 6
+	cmp byte [BVAR:byte_counter], 6
 	jne .exit
-	mov byte [cs:state], STATE_WRITE_MEM
+	mov byte [BVAR:state], STATE_WRITE_MEM
 	jmp read_uart
 
 	.exit:
@@ -425,7 +459,7 @@ read_uart:
 	; Write memory
 	;
 .state_write_memory:
-	mov eax, dword [cs:read_mem_addr]
+	mov eax, dword [BVAR:read_mem_addr]
 	call phys_to_seg
 
 	; SEG:OFF
@@ -433,20 +467,20 @@ read_uart:
 	mov si, bx
 
 	; Write
-	mov al, byte [cs:byte_read]
+	mov al, byte [BVAR:byte_read]
 	mov byte [ds:si], al
 
 	; Increment phys address
-	inc dword [cs:read_mem_addr]
+	inc dword [BVAR:read_mem_addr]
 
 	; Decrement and check
-	dec word [cs:read_mem_size]
+	dec word [BVAR:read_mem_size]
 	jz .end
 	jmp read_uart
 
 .end:
 	; Reset state
-	mov byte [cs:state], STATE_DEFAULT
+	mov byte [BVAR:state], STATE_DEFAULT
 
 	; Send an 'OK'
 	mov bl, MSG_OK
@@ -466,12 +500,12 @@ read_uart:
 .state_start_single_step:
 %ifndef UART_POLLING
 	; Retrieve segment+off
-	mov ax, [cs:saved_cs]
+	mov ax, [BVAR:saved_cs]
 	mov ds, ax
-	mov si, [cs:saved_eip]
+	mov si, [BVAR:saved_eip]
 
 	; Restore origin insn
-	mov eax, dword [cs:saved_insn]
+	mov eax, dword [BVAR:saved_insn]
 	mov dword [ds:si], eax
 
 	; Restore CS+EIP (just to be double sure where we
@@ -482,7 +516,7 @@ read_uart:
 	mov word [ss:bp+CS_OFF],  ax ; CS
 
 	; Set the 'should_step' to 1
-	mov byte [cs:should_step], 1
+	mov byte [BVAR:should_step], 1
 %endif
 
 .check_continue:
@@ -494,7 +528,7 @@ read_uart:
 
 	; Check if we should disable single-step or not
 	; i.e: if we are in a continue message
-	cmp byte [cs:byte_read], MSG_CONTINUE
+	cmp byte [BVAR:byte_read], MSG_CONTINUE
 	jne .not_continue
 
 	; Clear the 'TF' flag of our EFLAGS, and
@@ -503,7 +537,7 @@ read_uart:
 
 .not_continue:
 	; Reset our state
-	mov byte [cs:state], STATE_DEFAULT
+	mov byte [BVAR:state], STATE_DEFAULT
 
 	; Enable (or not) breakpoints
 	call enable_hw_breakpoints
@@ -543,11 +577,11 @@ read_uart:
 	; Software breapoint
 	;
 .state_add_sw_breakpoint:
-	mov eax, dword [cs:read_mem_addr]
+	mov eax, dword [BVAR:read_mem_addr]
 	mov DR0, eax
 
 	; Reset state
-	mov byte [cs:state], STATE_DEFAULT
+	mov byte [BVAR:state], STATE_DEFAULT
 
 	; Send an 'OK'
 	mov bl, MSG_OK
@@ -569,7 +603,7 @@ read_uart:
 	call disable_hw_breakpoints
 
 	; Reset state
-	mov byte [cs:state], STATE_DEFAULT
+	mov byte [BVAR:state], STATE_DEFAULT
 
 	; Send an 'OK'
 	mov bl, MSG_OK
@@ -595,8 +629,8 @@ read_uart:
 	; Read the register number and get its stack
 	; offset
 	xor ax,  ax
-	mov al,  [cs:first_param_byte]   ; reg number
-	mov ebx, [cs:second_param_dword] ; reg value
+	mov al,  [BVAR:first_param_byte]   ; reg number
+	mov ebx, [BVAR:second_param_dword] ; reg value
 	mov bp,  sp
 
 	cmp al, 8
@@ -614,7 +648,7 @@ read_uart:
 	mov word [ss:bp], bx
 .end_reg_write:
 	; Reset state
-	mov byte [cs:state], STATE_DEFAULT
+	mov byte [BVAR:state], STATE_DEFAULT
 
 	; Send an 'OK'
 	mov bl, MSG_OK
@@ -640,9 +674,9 @@ read_uart:
 	; and address
 	;
 .state_add_hw_watch:
-	mov   eax, [cs:second_param_dword]    ; Watch address
+	mov   eax, [BVAR:second_param_dword]    ; Watch address
 	mov   DR2, eax
-	movzx eax, byte [cs:first_param_byte] ; R/W
+	movzx eax, byte [BVAR:first_param_byte] ; R/W
 	shl   eax, 24  ; R/W at R/W 2
 	mov   ebx, DR7
 	or    ebx, eax
@@ -651,7 +685,7 @@ read_uart:
 	mov   DR7, ebx
 
 	; Reset state
-	mov byte [cs:state], STATE_DEFAULT
+	mov byte [BVAR:state], STATE_DEFAULT
 
 	; Send an 'OK'
 	mov bl, MSG_OK
@@ -675,7 +709,7 @@ read_uart:
 	mov DR7, eax
 
 	; Reset state
-	mov byte [cs:state], STATE_DEFAULT
+	mov byte [BVAR:state], STATE_DEFAULT
 
 	; Send an 'OK'
 	mov bl, MSG_OK
@@ -988,6 +1022,17 @@ saved_insn:
 %endif
 
 
+%ifdef BREAD_EMBEDDED
+; State machine and parameters in RAM (9 bytes), same layout as below
+state              equ BREAD_DATA_OFF + 0
+byte_read          equ BREAD_DATA_OFF + 1
+byte_counter       equ BREAD_DATA_OFF + 2
+read_mem_params    equ BREAD_DATA_OFF + 3
+read_mem_addr      equ read_mem_params
+first_param_byte   equ read_mem_params
+second_param_dword equ read_mem_params + 1
+read_mem_size      equ read_mem_params + 4
+%else
 ; State machine
 state:
 	db STATE_DEFAULT
@@ -1006,6 +1051,7 @@ second_param_dword:
 	db 0,0,0
 read_mem_size:
 	db 0,0
+%endif
 
 ; --------------------------------
 ; Strings

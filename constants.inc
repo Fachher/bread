@@ -39,13 +39,26 @@
 ; and later, in '.check_other_states' a jump to:
 ;     .state_<first_param>_params
 ;
+; Segment of the debugger's variables. Standalone (boot sector) the code
+; runs from RAM and keeps them in CS. Embedded in a BIOS ROM
+; (BREAD_EMBEDDED) CS is read-only: the variables live at
+; BREAD_DATA_SEG:BREAD_DATA_OFF and are reached through GS.
+%ifdef BREAD_EMBEDDED
+	%ifndef UART_POLLING
+		%error "BREAD_EMBEDDED needs UART_POLLING (no code patching in ROM)"
+	%endif
+	%define BVAR gs
+%else
+	%define BVAR cs
+%endif
+
 %macro define_start_and_params_state 3
 	;
 	; Start of state
 	;
 .state_start_%1:
-	mov byte [cs:byte_counter], 0
-	mov byte [cs:state], %2
+	mov byte [BVAR:byte_counter], 0
+	mov byte [BVAR:state], %2
 	jmp read_uart
 
 	;
@@ -53,12 +66,12 @@
 	;
 .state_%1_params:
 	; Save new byte read
-	movzx bx, byte [cs:byte_counter]
-	mov   byte [cs:read_mem_params+bx], al
-	inc   byte [cs:byte_counter]
+	movzx bx, byte [BVAR:byte_counter]
+	mov   byte [BVAR:read_mem_params+bx], al
+	inc   byte [BVAR:byte_counter]
 
 	; Check if we read everything
-	cmp byte [cs:byte_counter], %3
+	cmp byte [BVAR:byte_counter], %3
 	je  .state_%1
 	jmp read_uart
 %endmacro
