@@ -22,6 +22,7 @@
  * SOFTWARE.
  */
 
+#include <ctype.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <string.h>
@@ -58,11 +59,15 @@ static int serial_fd;
 #define SERIAL_STATE_REG_WRITE     0xA7
 #define SERIAL_STATE_ADD_HW_WATCH  0xB7
 #define SERIAL_STATE_REM_HW_WATCH  0xC7
+#define SERIAL_STATE_PORT_IO       0xD7
 #define SERIAL_MSG_OK              0x04
 
 /* Watch types. */
 #define HW_WATCH_WRITE  0x01
 #define HW_WATCH_ACCESS 0x03
+
+/* Port I/O operation: width in bytes, plus the write flag. */
+#define PORT_IO_WRITE 0x80
 
 /* Stop reasons. */
 #define STOP_REASON_NORMAL      10
@@ -76,6 +81,10 @@ static int have_x86_regs = 0;
 static uint8_t *dump_buffer;
 static uint32_t last_dump_phys_addr;
 static uint16_t last_dump_amnt;
+
+/* Port I/O in progress, needed to format the answer. */
+static int port_io_width;
+static int port_io_is_write;
 
 /* Breakpoint cache. */
 static uint32_t breakpoint_insn_addr;
@@ -703,6 +712,115 @@ static int handle_gdb_write_register(const char *buff, size_t len)
 	return (0);
 }
 
+/**
+ * @brief Sends @p text as the output of a monitor command.
+ *
+ * @param text Text to be shown by GDB.
+ */
+static void send_gdb_monitor_text(const char *text)
+{
+	size_t len = strlen(text);
+	send_gdb_cmd(encode_hex(text, len), len * 2);
+}
+
+/**
+ * @brief Parses a hexadecimal number, with or without '0x'.
+ *
+ * @param str   String to be parsed.
+ * @param max   Greatest value accepted.
+ * @param value Parsed value.
+ *
+ * @return Returns 0 if the number is valid, -1 otherwise.
+ */
+static int parse_hex(const char *str, uint32_t max, uint32_t *value)
+{
+	unsigned long long v;
+	char *end;
+
+	if (!isxdigit((unsigned char)*str))
+		return (-1);
+
+	v = strtoull(str, &end, 16);
+	if (*end || v > max)
+		return (-1);
+
+	*value = v;
+	return (0);
+}
+
+/**
+ * @brief Handles the 'monitor (qRcmd)' command from GDB:
+ *
+ *   inb|inw|inl <port>
+ *   outb|outw|outl <port> <value>
+ *
+ * All the numbers are hexadecimal and each command is exactly
+ * one bus access.
+ *
+ * @param buff Hex-encoded command line.
+ *
+ * @return Returns 0 if the command is valid, -1 otherwise.
+ *
+ * @note The access is done by the serial device, so GDB gets
+ * its answer from handle_serial_state_port_io().
+ */
+static int handle_gdb_monitor(const char *buff)
+{
+	static const char usage[] =
+		"inb|inw|inl <port>, outb|outw|outl <port> <value>"
+		" (all numbers in hex)\n";
+	char line[256] = {0};
+	char *cmd, *port_str, *value_str;
+	uint32_t port, value = 0;
+	size_t len = strlen(buff) / 2;
+	int width, write;
+
+	if (len < sizeof line)
+		memcpy(line, decode_hex(buff, len), len);
+
+	cmd       = strtok(line, " \t");
+	port_str  = strtok(NULL, " \t");
+	value_str = strtok(NULL, " \t");
+	if (!cmd || !port_str || strtok(NULL, " \t"))
+		goto usage;
+
+	write = !strncmp(cmd, "out", 3);
+	if (!write && strncmp(cmd, "in", 2))
+		goto usage;
+
+	cmd += write ? 3 : 2;
+	if (!strcmp(cmd, "b"))
+		width = 1;
+	else if (!strcmp(cmd, "w"))
+		width = 2;
+	else if (!strcmp(cmd, "l"))
+		width = 4;
+	else
+		goto usage;
+
+	if (parse_hex(port_str, 0xFFFF, &port) || write != !!value_str)
+		goto usage;
+	if (write && parse_hex(value_str, 0xFFFFFFFFu >> (32 - 8 * width),
+		&value))
+		goto usage;
+
+	/*
+	 * 0xD7 <value-4-bytes-LE> <port-2-bytes-LE> <operation-1-byte>
+	 *  ^--- port I/O command, 1-byte
+	 */
+	port_io_width = width;
+	send_serial_byte(SERIAL_STATE_PORT_IO);
+	send_serial_dword(value);
+	send_serial_word(port);
+	send_serial_byte(width | (write ? PORT_IO_WRITE : 0));
+	port_io_is_write = write;
+	return (0);
+
+usage:
+	send_gdb_monitor_text(usage);
+	return (-1);
+}
+
 /*
  * Keeps all the variables for the GDB state machine here
  */
@@ -799,6 +917,13 @@ static int handle_gdb_cmd(struct gdb_handle *gh)
 	case 'P':
 		handle_gdb_write_register(gh->cmd_buff,
 			sizeof gh->cmd_buff);
+		break;
+	/* Monitor commands. */
+	case 'q':
+		if (!strncmp(gh->cmd_buff, "qRcmd,", 6))
+			handle_gdb_monitor(gh->cmd_buff + 6);
+		else
+			send_gdb_unsupported_msg();
 		break;
 	/* Not-supported messages. */
 	default:
@@ -1159,6 +1284,11 @@ static void handle_serial_state_start(struct serial_handle *sh,
 		sh->state    = SERIAL_STATE_READ_MEM_CMD;
 		sh->buff_idx = 0;
 	}
+	else if (curr_byte == SERIAL_STATE_PORT_IO)
+	{
+		sh->state    = SERIAL_STATE_PORT_IO;
+		sh->buff_idx = 0;
+	}
 	else if (curr_byte == SERIAL_MSG_OK)
 		send_gdb_ok();
 }
@@ -1212,6 +1342,35 @@ static void handle_serial_state_read_mem_cmd(struct serial_handle *sh,
 
 
 /**
+ * @brief Handles the debugger response to an earlier port
+ * I/O command: the value read or written (4-bytes LE).
+ *
+ * @param sh Serial state data.
+ * @param curr_byte Current byte read.
+ */
+static void handle_serial_state_port_io(struct serial_handle *sh,
+	uint8_t curr_byte)
+{
+	static uint32_t value;
+	char text[16];
+
+	if (!sh->buff_idx)
+		value = 0;
+	value |= (uint32_t)curr_byte << (8 * sh->buff_idx++);
+	if (sh->buff_idx < 4)
+		return;
+
+	sh->state = SERIAL_STATE_START;
+	if (port_io_is_write)
+	{
+		send_gdb_ok();
+		return;
+	}
+	snprintf(text, sizeof text, "%0*x\n", port_io_width * 2, value);
+	send_gdb_monitor_text(text);
+}
+
+/**
  * @brief For each byte received, calls the appropriate
  * handler, accordingly with the byte and the current
  * state.
@@ -1253,6 +1412,10 @@ void handle_serial_msg(struct handler_fd *hfd)
 		case SERIAL_STATE_READ_MEM_CMD:
 			handle_serial_state_read_mem_cmd(&serial_handle,
 				curr_byte);
+			break;
+		/* PC has answered a port I/O command. */
+		case SERIAL_STATE_PORT_IO:
+			handle_serial_state_port_io(&serial_handle, curr_byte);
 			break;
 		}
 	}

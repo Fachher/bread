@@ -237,6 +237,7 @@ MSG_WRITE_MEM        equ 0xF8
 MSG_CTRLC            equ 0x03
 MSG_OK               equ 0x04
 MSG_REG_WRITE        equ 0xA7
+MSG_PORT_IO          equ 0xD7
 
 ; States
 ; ------
@@ -247,3 +248,10 @@ STATE_WRITE_MEM_PARAMS  equ 0x04 ; Write memory params state
 STATE_SW_BREAKPOINT     equ 0x05 ; SW breakpoint state
 STATE_REG_WRITE_PARAMS  equ 0x06 ; Reg write parameters
 STATE_HW_WATCH          equ 0x07 ; HW watchpoint
+STATE_PORT_IO           equ 0x08 ; Port I/O parameters
+
+; Port I/O operation (MSG_PORT_IO): width in bytes, plus the write flag
+; ------------------
+PORT_IO_BYTE            equ 0x01
+PORT_IO_WORD            equ 0x02
+PORT_IO_WRITE           equ 0x80

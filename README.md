@@ -42,6 +42,7 @@ By implementing the GDB stub, BREAD has many features out-of-the-box. The follow
 - Single-Step ([si], stepi) and continue ([c], continue)
 - Breakpoints ([b], break)[^bp_note]
 - Hardware Watchpoints ([watch] and its siblings)[^watchp_note]
+- Port I/O (`monitor inb|inw|inl <port>`, `monitor outb|outw|outl <port> <value>`, all numbers in hex)
 
 [x]: https://sourceware.org/gdb/onlinedocs/gdb/Memory.html
 [c]: https://sourceware.org/gdb/download/onlinedocs/gdb/Continuing-and-Stepping.html

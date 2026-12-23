@@ -63,9 +63,7 @@ _start:
 	; Called in real mode: the IVT is at 0000:0000
 	xor bx, bx
 	mov ds, bx
-	jmp .configure_handlers
-%endif
-
+%else
 	; Check the current IDT pointer and save
 	; our entry to it
 	mov ax, cs
@@ -95,6 +93,7 @@ _start:
 		mov  si, str_idt_gt1MB_error
 		call uart_write_string
 		jmp  .exit
+%endif
 
 .configure_handlers:
 	; Set int1 handler
@@ -175,7 +174,6 @@ _start:
 
 	; Return from caller/BIOS
 	retf
-%endif
 
 random_data: dd 0xdeadbeef
 
@@ -187,6 +185,7 @@ nop
 nop
 nop
 nop
+%endif
 
 ;
 ; INT1 handler
@@ -361,6 +360,9 @@ read_uart:
 	cmp al, MSG_REM_HW_WATCH  ; Remove a hw watchpoint
 	je .state_start_rem_hw_watch
 
+	cmp al, MSG_PORT_IO       ; Read or write an I/O port
+	je .state_start_port_io
+
 	jmp read_uart             ; Unrecognized byte
 
 	; Already inside a state, check which one
@@ -383,6 +385,9 @@ read_uart:
 
 	cmp byte [BVAR:state], STATE_HW_WATCH
 	je .state_add_hw_watch_params
+
+	cmp byte [BVAR:state], STATE_PORT_IO
+	je .state_port_io_params
 
 	jmp read_uart
 
@@ -716,6 +721,67 @@ read_uart:
 	call uart_write_byte
 	jmp read_uart
 
+	; ---------------------------------------------
+	; Port I/O operations
+	; ---------------------------------------------
+
+	; Define port I/O state
+	;
+	; Params: value (4-bytes LE, ignored for reads) +
+	;         port (2-bytes LE) + operation (1-byte)
+	define_start_and_params_state \
+		port_io, STATE_PORT_IO, 7
+
+	;
+	; Exactly one IN or OUT of the given width; the answer is
+	; MSG_PORT_IO + the value read or written (4-bytes LE)
+	;
+.state_port_io:
+	mov eax, dword [BVAR:port_io_value]
+	mov dx,  word  [BVAR:port_io_port]
+	mov cl,  byte  [BVAR:port_io_op]
+
+	test cl, PORT_IO_WRITE
+	jnz .port_write
+
+	xor  eax, eax
+	test cl, PORT_IO_BYTE
+	jnz .port_read_byte
+	test cl, PORT_IO_WORD
+	jnz .port_read_word
+	in  eax, dx
+	jmp .port_answer
+.port_read_byte:
+	in  al, dx
+	jmp .port_answer
+.port_read_word:
+	in  ax, dx
+	jmp .port_answer
+
+.port_write:
+	test cl, PORT_IO_BYTE
+	jnz .port_write_byte
+	test cl, PORT_IO_WORD
+	jnz .port_write_word
+	out dx, eax
+	jmp .port_answer
+.port_write_byte:
+	out dx, al
+	jmp .port_answer
+.port_write_word:
+	out dx, ax
+
+.port_answer:
+	push eax
+	mov bl, MSG_PORT_IO
+	call uart_write_byte
+	pop ebx
+	call uart_write_dword
+
+	; Reset state
+	mov byte [BVAR:state], STATE_DEFAULT
+	jmp read_uart
+
 exit_int4:
 	pop_regs
 	iret
@@ -773,6 +839,7 @@ setup_uart:
 %endif
 	ret
 
+%ifndef BREAD_EMBEDDED
 ;
 ; Write a string to UART
 ; Parameters:
@@ -788,6 +855,7 @@ uart_write_string:
 		jmp .loop
 	.out:
 		ret
+%endif
 
 ;
 ; Write a single byte to UART
@@ -1006,9 +1074,11 @@ enable_insn_hw_bp:
 ; --------------------------------
 ; Data
 ; --------------------------------
+%ifndef BREAD_EMBEDDED
 idtptr:
 	idt_limit: dw 0
 	idt_base:  dd 0
+%endif
 
 %ifndef UART_POLLING
 should_step:
@@ -1023,7 +1093,7 @@ saved_insn:
 
 
 %ifdef BREAD_EMBEDDED
-; State machine and parameters in RAM (9 bytes), same layout as below
+; State machine and parameters in RAM (10 bytes), same layout as below
 state              equ BREAD_DATA_OFF + 0
 byte_read          equ BREAD_DATA_OFF + 1
 byte_counter       equ BREAD_DATA_OFF + 2
@@ -1032,6 +1102,9 @@ read_mem_addr      equ read_mem_params
 first_param_byte   equ read_mem_params
 second_param_dword equ read_mem_params + 1
 read_mem_size      equ read_mem_params + 4
+port_io_value      equ read_mem_params
+port_io_port       equ read_mem_params + 4
+port_io_op         equ read_mem_params + 6
 %else
 ; State machine
 state:
@@ -1045,15 +1118,21 @@ byte_counter:  ; Byte counter in a sequence of bytes read
 
 read_mem_params:
 read_mem_addr:
+port_io_value:
 first_param_byte:
 	db 0
 second_param_dword:
 	db 0,0,0
 read_mem_size:
+port_io_port:
 	db 0,0
+port_io_op:
+	db 0
 %endif
 
 ; --------------------------------
 ; Strings
 ; --------------------------------
+%ifndef BREAD_EMBEDDED
 str_idt_gt1MB_error: db 'IDT >= 1MB', 0
+%endif
