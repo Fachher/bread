@@ -50,8 +50,7 @@ static int serial_fd;
 
 /* Serial handle states. */
 #define SERIAL_STATE_START         0x10
-#define SERIAL_STATE_ADD_SW_BREAK  0xA8
-#define SERIAL_STATE_REM_SW_BREAK  0xB8
+#define SERIAL_STATE_SET_SW_BREAK  0xA8
 #define SERIAL_STATE_SS            0xC8
 #define SERIAL_STATE_READ_MEM_CMD  0xD8
 #define SERIAL_STATE_CONTINUE      0xE8
@@ -87,7 +86,10 @@ static int port_io_width;
 static int port_io_is_write;
 
 /* Breakpoint cache. */
-static uint32_t breakpoint_insn_addr;
+static uint32_t breakpoint_insn_addr[3];
+
+/* Debug register of each one, DR2 is the watchpoint. */
+static const uint8_t breakpoint_insn_dr[3] = {0, 1, 3};
 
 /**
  * Mini-buffr to hold different byte-sized values
@@ -531,13 +533,40 @@ static int handle_gdb_write_memory_hex(const char *buff, size_t len)
 }
 
 /**
+ * @brief Replaces the address of an instruction breakpoint;
+ * 0 stands for a free one.
+ *
+ * @param old_addr Address to be replaced.
+ * @param new_addr New address.
+ *
+ * @return Returns 0 if @p old_addr was found, -1 otherwise.
+ */
+static int set_insn_breakpoint(uint32_t old_addr, uint32_t new_addr)
+{
+	int i;
+
+	for (i = 0; i < 3; i++)
+	{
+		if (breakpoint_insn_addr[i] != old_addr)
+			continue;
+
+		breakpoint_insn_addr[i] = new_addr;
+		send_serial_byte(SERIAL_STATE_SET_SW_BREAK);
+		send_serial_byte(breakpoint_insn_dr[i]);
+		send_serial_dword(new_addr);
+		return (0);
+	}
+	return (-1);
+}
+
+/**
  * @brief Handles the 'add breakpoint (Zn)' command from GDB.
  *
  * This routine handles all kinds of breakpoints that GDB
  * might ask for, from Z0 to Z4. Please note that even
  * SW breakpoints are handled as HW breakpoints, and this
- * current implementation only supports 1 instruction
- * breakpoint and 1 hw watchpoint (whether access or write).
+ * current implementation only supports 3 instruction
+ * breakpoints and 1 hw watchpoint (whether access or write).
  *
  * The only kind of breakpoint that is not supported is the
  * 'Z3' or 'read watchpoint', because x86 does not supports
@@ -577,9 +606,8 @@ static int handle_gdb_add_breakpoint(const char *buff, size_t len)
 	 */
 	case '0':
 	case '1':
-		breakpoint_insn_addr = addr;
-		send_serial_byte(SERIAL_STATE_ADD_SW_BREAK);
-		send_serial_dword(breakpoint_insn_addr);
+		if (!addr || set_insn_breakpoint(0, addr) < 0)
+			send_gdb_error();
 		break;
 	/* Write watchpoint. */
 	case '2':
@@ -605,8 +633,7 @@ static int handle_gdb_add_breakpoint(const char *buff, size_t len)
 /**
  * @brief Handles the 'remove breakpoint (zn)' command from GDB.
  *
- * Since one breakpoint for instruction and one for data is
- * supported, the address provided in the packet is ignored.
+ * Only one watchpoint is supported, so its address is ignored.
  *
  * @param Message buffer to be parsed.
  * @param Buffer length.
@@ -616,26 +643,24 @@ static int handle_gdb_add_breakpoint(const char *buff, size_t len)
 static int handle_gdb_remove_breakpoint(const char *buff, size_t len)
 {
 	const char *ptr = buff;
+	uint32_t addr;
 
 	/* Skip 'z0'. */
 	expect_char('z', ptr, len);
 	expect_char_range('0', '4', ptr, len);
 	expect_char(',', ptr, len);
+	addr = read_int(ptr, &len, &ptr, 16);
 
 	/*
 	 * Check which type of breakpoint we have and act
 	 * accordingly.
-	 *
-	 * Since we only support 1 instruction (ATM) and 1
-	 * data breakpoint, there is no need to check
-	 * address and etc...
 	 */
 	switch (buff[1]) {
 	/* Instruction break. */
 	case '0':
 	case '1':
-		breakpoint_insn_addr = 0;
-		send_serial_byte(SERIAL_STATE_REM_SW_BREAK);
+		if (!addr || set_insn_breakpoint(addr, 0) < 0)
+			send_gdb_error();
 		break;
 	/* Remaining. */
 	case '2':

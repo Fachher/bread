@@ -55,8 +55,8 @@ By implementing the GDB stub, BREAD has many features out-of-the-box. The follow
 [restore]: https://sourceware.org/gdb/onlinedocs/gdb/Dump_002fRestore-Files.html
 [registers]: https://sourceware.org/gdb/onlinedocs/gdb/Registers.html#Registers
 
-[^bp_note]: Breakpoints are implemented as hardware breakpoints and therefore have a limited number of available breakpoints. In the current implementation, only 1 active breakpoint at a time!
-[^watchp_note]: Hardware watchpoints (like breakpoints) are also only supported one at a time.
+[^bp_note]: Breakpoints are implemented as hardware breakpoints and therefore have a limited number of available breakpoints. In the current implementation, up to 3 breakpoints can be active at a time.
+[^watchp_note]: Hardware watchpoints are only supported one at a time.
 
 ## GDB Symbols
 Reverse engineering a raw binary, such as a BIOS, in GDB automatically implies not having its original symbols. However, as the RE process progresses, the user/programmer/hacker gains a better understanding of certain parts of the code, and static analysis tools like IDA, Cutter, Ghidra, and others allow for the addition of annotations, comments, function definitions, and more. These enhancements significantly boost the user's productivity.

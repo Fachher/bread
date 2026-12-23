@@ -145,7 +145,9 @@ DR7_LE_GE_L0   equ 0x701
 DR7_LE2_RW     equ (3<<24)
 DR7_LE2_4byte  equ (3<<26)
 DR7_L0         equ (1<<0)
+DR7_L1         equ (1<<2)
 DR7_L2         equ (1<<4)
+DR7_L3         equ (1<<6)
 STOP_REASON_NORMAL      equ 10
 STOP_REASON_WATCHPOINT  equ 20
 
@@ -226,8 +228,7 @@ STOP_OPC equ 0x90fdebf4 ; (f4) (eb fd) (90)
 ; ---------------
 
 ; The machine has stopped in single-step mode!
-MSG_ADD_SW_BREAK     equ 0xA8
-MSG_REM_SW_BREAK     equ 0xB8
+MSG_SET_SW_BREAK     equ 0xA8
 MSG_ADD_HW_WATCH     equ 0xB7
 MSG_REM_HW_WATCH     equ 0xC7
 MSG_SINGLE_STEP      equ 0xC8

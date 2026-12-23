@@ -110,6 +110,13 @@ _start:
 	sti
 %endif
 
+	; No breakpoints left from before a warm start
+	xor eax, eax
+	mov DR0, eax
+	mov DR1, eax
+	mov DR2, eax
+	mov DR3, eax
+
 	; Set DR7 to a known value
 	mov eax, DR7_LE_GE ; GE/DE/disabled
 	mov DR7, eax
@@ -345,11 +352,8 @@ read_uart:
 	cmp al, MSG_CTRLC         ; Ctrl-C/break
 	je .state_start_ctrlc
 
-	cmp al, MSG_ADD_SW_BREAK  ; Add 'software' breakpoint
-	je .state_start_add_sw_breakpoint
-
-	cmp al, MSG_REM_SW_BREAK  ; Remove 'sw' breakpoint
-	je .state_start_rem_sw_break
+	cmp al, MSG_SET_SW_BREAK  ; Set/clear 'software' breakpoint
+	je .state_start_set_sw_breakpoint
 
 	cmp al, MSG_REG_WRITE
 	je .state_start_reg_write ; Write into register
@@ -378,7 +382,7 @@ read_uart:
 	je .state_write_memory
 
 	cmp byte [BVAR:state], STATE_SW_BREAKPOINT
-	je .state_add_sw_breakpoint_params
+	je .state_set_sw_breakpoint_params
 
 	cmp byte [BVAR:state], STATE_REG_WRITE_PARAMS
 	je .state_reg_write_params
@@ -484,13 +488,7 @@ read_uart:
 	jmp read_uart
 
 .end:
-	; Reset state
-	mov byte [BVAR:state], STATE_DEFAULT
-
-	; Send an 'OK'
-	mov bl, MSG_OK
-	call uart_write_byte
-	jmp read_uart
+	jmp .reply_ok
 
 
 	; ---------------------------------------------
@@ -560,7 +558,7 @@ read_uart:
 	                      ; we're dealing with a single-step
 
 	; ---------------------------------------------
-	; Add 'software' breakpoint
+	; Set or clear a 'software' breakpoint
 	; ---------------------------------------------
 
 	; Note: Although this is expected to be a sw breakpoint,
@@ -574,39 +572,32 @@ read_uart:
 
 	; Define sw breakpoint state
 	;
-	; Params: phys address to break (4-bytes LE)
+	; Params: debug register (1-byte: 0, 1 or 3; DR2 is the
+	;         watchpoint) + phys address to break (4-bytes LE),
+	;         0 = no breakpoint
 	define_start_and_params_state \
-		add_sw_breakpoint, STATE_SW_BREAKPOINT, 4
+		set_sw_breakpoint, STATE_SW_BREAKPOINT, 5
 
 	;
 	; Software breapoint
 	;
-.state_add_sw_breakpoint:
-	mov eax, dword [BVAR:read_mem_addr]
+.state_set_sw_breakpoint:
+	mov eax, dword [BVAR:second_param_dword]
+	cmp byte [BVAR:first_param_byte], 1
+	ja  .set_dr3
+	je  .set_dr1
 	mov DR0, eax
-
-	; Reset state
-	mov byte [BVAR:state], STATE_DEFAULT
-
-	; Send an 'OK'
-	mov bl, MSG_OK
-	call uart_write_byte
-	jmp read_uart
-
-	; ---------------------------------------------
-	; Remove 'software' breakpoint
-	; ---------------------------------------------
+	jmp .reply_ok
+.set_dr1:
+	mov DR1, eax
+	jmp .reply_ok
+.set_dr3:
+	mov DR3, eax
 
 	;
-	; Start of state
+	; Common end of the commands without an answer of their own
 	;
-.state_start_rem_sw_break:
-	; Since we only support 1 instruction breakpoint
-	; we only remove that...
-	xor eax, eax
-	mov DR0, eax
-	call disable_hw_breakpoints
-
+.reply_ok:
 	; Reset state
 	mov byte [BVAR:state], STATE_DEFAULT
 
@@ -652,13 +643,7 @@ read_uart:
 	add bp, ax
 	mov word [ss:bp], bx
 .end_reg_write:
-	; Reset state
-	mov byte [BVAR:state], STATE_DEFAULT
-
-	; Send an 'OK'
-	mov bl, MSG_OK
-	call uart_write_byte
-	jmp read_uart
+	jmp .reply_ok
 
 	; ---------------------------------------------
 	; Add hardware watchpoint operations
@@ -689,13 +674,7 @@ read_uart:
 	or    ebx, DR7_LE2_4byte
 	mov   DR7, ebx
 
-	; Reset state
-	mov byte [BVAR:state], STATE_DEFAULT
-
-	; Send an 'OK'
-	mov bl, MSG_OK
-	call uart_write_byte
-	jmp read_uart
+	jmp .reply_ok
 
 	; ---------------------------------------------
 	; Remove hardware watchpoint operations
@@ -713,13 +692,7 @@ read_uart:
 	and eax, ~(DR7_L2 | DR7_LE2_RW | DR7_LE2_4byte)
 	mov DR7, eax
 
-	; Reset state
-	mov byte [BVAR:state], STATE_DEFAULT
-
-	; Send an 'OK'
-	mov bl, MSG_OK
-	call uart_write_byte
-	jmp read_uart
+	jmp .reply_ok
 
 	; ---------------------------------------------
 	; Port I/O operations
@@ -990,9 +963,9 @@ disable_hw_breakpoints:
 	mov eax, DR6
 	xor al,  al   ; Clear L0/G0-L3/G3
 	mov DR6, eax
-	; Disable LE0 and LE2
+	; Disable all of them
 	mov eax, DR7
-	and al, ~(DR7_L0 | DR7_L2)
+	and al, ~(DR7_L0 | DR7_L1 | DR7_L2 | DR7_L3)
 	mov DR7, eax
 	ret
 
@@ -1049,26 +1022,30 @@ enable_insn_hw_bp:
 	movzx ebx, word [ss:bp+EIP_OFF]
 	add   eax, ebx ; Current physical address
 
-	; Check if there is something First
-	mov ebx, DR0
-	cmp ebx, 0
+	;
+	; Enable each breakpoint that is set, except at the current
+	; address: it would stop again right away
+	;
 	mov ecx, DR7
-	jz  .not_enable
-
-	;
-	; Compare current addr with break addr
-	; if the same, if shouldn't enable it!
-	; otherwise, thats no problem =)
-	;
-	cmp eax, ebx
-	jne .enable
-.not_enable:
-	and ecx, ~DR7_L0 ; Disabled
-	jmp .exit
-.enable:
-	or  ecx,  DR7_L0 ; Enabled
-.exit:
+	and cl, ~(DR7_L0 | DR7_L1 | DR7_L3)
+	mov ebx, DR0
+	mov dl, DR7_L0
+	call .check
+	mov ebx, DR1
+	mov dl, DR7_L1
+	call .check
+	mov ebx, DR3
+	mov dl, DR7_L3
+	call .check
 	mov DR7, ecx
+	ret
+.check:
+	test ebx, ebx
+	jz .skip
+	cmp eax, ebx
+	je .skip
+	or cl, dl
+.skip:
 	ret
 
 ; --------------------------------
