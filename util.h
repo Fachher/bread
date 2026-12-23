@@ -66,21 +66,21 @@
 	#define send_serial_byte(b) \
 		do { \
 			uint8_t byte = (b); \
-			send_all(serial_fd, &byte, 1); \
+			send_serial(serial_fd, &byte, 1); \
 		} while(0)
 
 	/* Send a word (16-bit) to the serial device. */
 	#define send_serial_word(w) \
 		do { \
 			uint16_t word = (w); \
-			send_all(serial_fd, &word, 2); \
+			send_serial(serial_fd, &word, 2); \
 		} while(0)
 
 	/* Send a double word (32-bit) to the serial device. */
 	#define send_serial_dword(dw) \
 		do { \
 			uint32_t dword = (dw); \
-			send_all(serial_fd, &dword, 4); \
+			send_serial(serial_fd, &dword, 4); \
 		} while(0)
 
 	/* Math macros. */

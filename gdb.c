@@ -528,7 +528,7 @@ static int handle_gdb_write_memory_hex(const char *buff, size_t len)
 	send_serial_byte(SERIAL_STATE_WRITE_MEM_CMD);
 	send_serial_dword(addr);
 	send_serial_word(amnt);
-	send_all(serial_fd, memory, amnt);
+	send_serial(serial_fd, memory, amnt);
 	return (0);
 }
 

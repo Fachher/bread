@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -87,6 +88,78 @@ ssize_t send_all(
 			return (-1);
 		p += ret;
 		len -= ret;
+	}
+	return (0);
+}
+
+/**
+ * @brief Checks if a USB packet with this data ends with a stuffed
+ * bit.
+ *
+ * USB inserts a 0 bit after six 1 bits, even at the end of the
+ * packet, after the CRC16. At least one USB serial adapter
+ * (CH340) gets this case wrong: the data is lost, or received
+ * as 00h.
+ *
+ * @param data Packet data.
+ * @param len Data length.
+ *
+ * @return Returns 1 if so, 0 otherwise.
+ */
+static int ends_with_bit_stuffing(const uint8_t *data, size_t len)
+{
+	uint16_t crc = 0xFFFF;
+	size_t i;
+	int bit, ones;
+
+	for (i = 0; i < len; i++)
+	{
+		crc ^= data[i];
+		for (bit = 0; bit < 8; bit++)
+			crc = (crc >> 1) ^ ((crc & 1) ? 0xA001 : 0);
+	}
+
+	/* Sent inverted, highest bit last. */
+	for (ones = 0; ones < 16 && !(crc & 0x8000); ones++)
+		crc <<= 1;
+	return (ones == 6 || ones == 12);
+}
+
+/**
+ * @brief Send @p len bytes to the serial device, in packets
+ * that every USB adapter gets right.
+ *
+ * Packets of one byte are fine, except for F9h and FAh: these
+ * are sent together with the next bytes, or the previous one.
+ *
+ * @param fd Serial device or socket.
+ * @param buf Buffer to be sent.
+ * @param len Buffer length.
+ *
+ * @return Returns 0 if success, -1 otherwise.
+ */
+ssize_t send_serial(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = buf;
+	size_t n;
+
+	if (!isatty(fd))
+		return (send_all(fd, buf, len));
+
+	while (len)
+	{
+		n = 1;
+		while (n < len && (ends_with_bit_stuffing(p, n) ||
+			(len - n == 1 && ends_with_bit_stuffing(p + n, 1))))
+		{
+			n++;
+		}
+
+		/* Written one by one, tcdrain() keeps them apart. */
+		if (send_all(fd, p, n) < 0 || tcdrain(fd) < 0)
+			return (-1);
+		p   += n;
+		len -= n;
 	}
 	return (0);
 }
